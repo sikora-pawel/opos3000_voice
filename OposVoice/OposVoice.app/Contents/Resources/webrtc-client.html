@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>OposVoice WebRTC</title></head>
+<body>
+<audio id="remoteAudio" autoplay></audio>
+<script>
+(function() {
+    let pc = null, dc = null, pingTimer = null, pcId = null;
+    const STUN = {urls: 'stun:stun.l.google.com:19302'};
+
+    function uid() {
+        return Math.random().toString(36).slice(2, 10);
+    }
+
+    function post(type, data) {
+        window.webkit.messageHandlers.oposVoice.postMessage(
+            Object.assign({type: type}, data || {})
+        );
+    }
+
+    window.oposConnect = async function() {
+        try {
+            pc = new RTCPeerConnection({iceServers: [STUN]});
+
+            // Audio transceiver (sendrecv) - index 0
+            pc.addTransceiver('audio', {direction: 'sendrecv'});
+            // Video transceiver (sendrecv) - index 1, for SmallWebRTC protocol compat
+            pc.addTransceiver('video', {direction: 'sendrecv'});
+
+            // Get mic audio and attach to audio transceiver
+            const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+            const sender = pc.getTransceivers()[0].sender;
+            await sender.replaceTrack(stream.getAudioTracks()[0]);
+
+            // Remote audio playback
+            pc.ontrack = function(ev) {
+                if (ev.track.kind === 'audio') {
+                    document.getElementById('remoteAudio').srcObject =
+                        new MediaStream([ev.track]);
+                }
+            };
+
+            // Data channel (SmallWebRTC uses "chat", ordered)
+            dc = pc.createDataChannel('chat', {ordered: true});
+
+            dc.onopen = function() {
+                // Track status: audio enabled
+                dc.send(JSON.stringify({
+                    type: 'signalling',
+                    message: {type: 'trackStatus', receiver_index: 0, enabled: true}
+                }));
+                // Track status: video disabled
+                dc.send(JSON.stringify({
+                    type: 'signalling',
+                    message: {type: 'trackStatus', receiver_index: 1, enabled: false}
+                }));
+                // RTVI client-ready
+                dc.send(JSON.stringify({
+                    label: 'rtvi-ai',
+                    type: 'client-ready',
+                    id: uid(),
+                    data: {version: '1.0.0', about: {library: 'opos-voice'}}
+                }));
+                // Keepalive ping every 1s
+                pingTimer = setInterval(function() {
+                    if (dc && dc.readyState === 'open') {
+                        dc.send('ping: ' + Date.now());
+                    }
+                }, 1000);
+
+                post('status', {status: 'connected'});
+            };
+
+            dc.onmessage = function(ev) {
+                try {
+                    var msg = JSON.parse(ev.data);
+                    if (msg.label === 'rtvi-ai') {
+                        switch (msg.type) {
+                            case 'bot-ready':
+                                post('status', {status: 'bot-ready'});
+                                break;
+                            case 'user-transcription':
+                                post('user-transcription', {
+                                    text: msg.data.text,
+                                    'final': !!msg.data.final
+                                });
+                                break;
+                            case 'bot-transcription':
+                                post('bot-transcription', {
+                                    text: msg.data.text,
+                                    'final': !!msg.data.final
+                                });
+                                break;
+                        }
+                    }
+                } catch(e) {
+                    // Non-JSON (pong, etc.) — ignore
+                }
+            };
+
+            dc.onclose = function() {
+                post('status', {status: 'disconnected'});
+            };
+
+            pc.onconnectionstatechange = function() {
+                if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+                    cleanup();
+                    post('status', {status: 'disconnected'});
+                }
+            };
+
+            // Create SDP offer
+            var offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+
+            // Wait for ICE gathering to complete
+            await new Promise(function(resolve) {
+                if (pc.iceGatheringState === 'complete') return resolve();
+                pc.onicegatheringstatechange = function() {
+                    if (pc.iceGatheringState === 'complete') resolve();
+                };
+            });
+
+            // Send offer to bot server
+            var resp = await fetch('http://localhost:7860/api/offer', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    sdp: pc.localDescription.sdp,
+                    type: pc.localDescription.type
+                })
+            });
+            var answer = await resp.json();
+            pcId = answer.pc_id;
+            await pc.setRemoteDescription({sdp: answer.sdp, type: answer.type});
+
+        } catch(e) {
+            post('error', {message: '' + e});
+        }
+    };
+
+    function cleanup() {
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        if (dc) { try { dc.close(); } catch(e) {} dc = null; }
+        if (pc) {
+            pc.getSenders().forEach(function(s) {
+                if (s.track) s.track.stop();
+            });
+            try { pc.close(); } catch(e) {}
+            pc = null;
+        }
+        pcId = null;
+    }
+
+    window.oposDisconnect = function() {
+        if (dc && dc.readyState === 'open') {
+            try {
+                dc.send(JSON.stringify({
+                    label: 'rtvi-ai',
+                    type: 'disconnect-bot',
+                    id: uid(),
+                    data: {}
+                }));
+            } catch(e) {}
+        }
+        cleanup();
+        post('status', {status: 'disconnected'});
+    };
+})();
+</script>
+</body>
+</html>

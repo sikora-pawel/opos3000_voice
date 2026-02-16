@@ -173,7 +173,7 @@ class TTSMLXIsolated(TTSService):
         return True
 
     @traced_tts
-    async def run_tts(self, text: str) -> AsyncGenerator[Frame, None]:
+    async def run_tts(self, text: str, context_id: str = "") -> AsyncGenerator[Frame, None]:
         """Generate speech using isolated worker process."""
         logger.debug(f"{self}: Generating TTS [{text}]")
 
